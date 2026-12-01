@@ -14,7 +14,7 @@ class Config:
     cli_sha256: str | None = None      # ghim phiên bản: băm SHA-256 của tệp thực thi (bắt buộc ở production)
     work_root: str = "/tmp/runner"     # nên là tmpfs
     max_concurrency: int = 2
-    timeout_s: int = 300
+    timeout_s: int = 900
     max_body: int = 1_048_576          # 1 MiB
     max_prompt_bytes: int = 100_000    # đối số lệnh của HĐH có giới hạn (~128 KB)
     max_output_bytes: int = 4_000_000
@@ -50,7 +50,7 @@ class Config:
             cli_sha256=(env.get("RUNNER_CLI_SHA256") or None),
             work_root=env.get("RUNNER_WORK_ROOT", "/tmp/runner"),
             max_concurrency=int(env.get("RUNNER_MAX_CONCURRENCY", "2")),
-            timeout_s=int(env.get("RUNNER_TIMEOUT_S", "300")),
+            timeout_s=int(env.get("RUNNER_TIMEOUT_S", "900")),
             grok_deny_file=env.get("RUNNER_GROK_DENY_FILE"),
             grok_sandbox=env.get("RUNNER_GROK_SANDBOX", ""),
             port=int(env.get("RUNNER_PORT", "8800")),

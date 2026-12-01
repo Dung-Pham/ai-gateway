@@ -9,7 +9,7 @@ class Settings:
     key_pepper: str                       # CHÍNH XÁC chuỗi APP_KEY của Laravel (kể cả tiền tố "base64:")
     runner_secrets: dict = field(default_factory=dict)   # nhãn tài khoản -> bí mật runner
     admin_token: str | None = None
-    runner_timeout_s: int = 330
+    runner_timeout_s: int = 960   # phải lớn hơn RUNNER_TIMEOUT_S của runner (900); lâu chỉ là cảnh báo, không cắt bài đang viết dở
     timezone: str = "Asia/Ho_Chi_Minh"
     max_body: int = 2_000_000
     default_cooldown_s: int = 1800
@@ -38,7 +38,7 @@ class Settings:
         if not url:
             raise SystemExit("Thiếu DATABASE_URL (hoặc DATABASE_URL_FILE).")
         return Settings(database_url=url, key_pepper=pepper, runner_secrets=secrets, admin_token=read("GATEWAY_ADMIN_TOKEN_FILE", False),
-                        timezone=env.get("APP_TIMEZONE", "Asia/Ho_Chi_Minh"), search_model=env.get("GATEWAY_SEARCH_MODEL", "haiku"),
+                        runner_timeout_s=int(env.get("GATEWAY_RUNNER_TIMEOUT_S", "960")), timezone=env.get("APP_TIMEZONE", "Asia/Ho_Chi_Minh"), search_model=env.get("GATEWAY_SEARCH_MODEL", "haiku"),
                         check_models=_check_models(env.get("GATEWAY_CHECK_MODELS")))
 
 
