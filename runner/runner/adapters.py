@@ -11,12 +11,16 @@
 import json
 import os
 import re
+import select
+import signal
+import subprocess
 import threading
 import time
 
 from .context import copy_secret, sync_back
 from . import search as S
 from .errors import RunnerError, looks_auth_expired, looks_rate_limited
+from .proc import build_env
 
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
@@ -44,6 +48,65 @@ def _first_json_object(text: str):
 
 def _tokens(**kw):
     return {k: int(v or 0) for k, v in kw.items()}
+
+
+def codex_quota_from_rate_limits(rl) -> dict:
+    """Đổi `rateLimits` của Codex (account/rateLimits/read, đã quan sát thật 01/12/2026 với codex-cli 0.163.0) sang dạng của Claude:
+    {five_hour|seven_day: {utilization: 0..1, resets_at}}. Cửa sổ nhận theo ĐỘ DÀI (gói Plus chỉ có cửa sổ tuần, gói khác có thêm cửa sổ 5 giờ)."""
+    out = {}
+    for w in ((rl or {}).get("primary"), (rl or {}).get("secondary")):
+        if not isinstance(w, dict) or not isinstance(w.get("usedPercent"), (int, float)) or not isinstance(w.get("windowDurationMins"), (int, float)):
+            continue
+        mins = w["windowDurationMins"]
+        key = "five_hour" if mins <= 360 else "seven_day" if mins >= 10000 else None
+        if key and key not in out:
+            out[key] = {"utilization": max(0.0, min(1.0, w["usedPercent"] / 100.0)), "resets_at": w.get("resetsAt")}
+    return out
+
+
+def read_codex_quota(cfg, env, cwd, timeout_s=15) -> dict:
+    """Hỏi `codex app-server` mức dùng hiện tại. Mọi lỗi đều trả {} (không để việc đo làm hỏng lượt gọi chính)."""
+    p = None
+    try:
+        p = subprocess.Popen([cfg.cli_bin, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=env, cwd=cwd, start_new_session=True, text=True)
+
+        def send(o):
+            p.stdin.write(json.dumps(o) + "\n")
+            p.stdin.flush()
+
+        def recv(want):
+            end = time.monotonic() + timeout_s
+            while time.monotonic() < end:
+                if not select.select([p.stdout], [], [], 0.5)[0]:
+                    continue
+                line = p.stdout.readline()
+                if not line:
+                    return None
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(o, dict) and o.get("id") == want:
+                    return o
+            return None
+
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "aigw-runner", "version": "1"}}})
+        if recv(1) is None:
+            return {}
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read", "params": {}})
+        r = recv(2)
+        return codex_quota_from_rate_limits(((r or {}).get("result") or {}).get("rateLimits"))
+    except (OSError, ValueError):
+        return {}
+    finally:
+        if p is not None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
 
 
 class Adapter:
@@ -434,7 +497,11 @@ class CodexAdapter(Adapter):
         return {"text": text, "model": req_model(ctx),
                 "usage": _tokens(input_tokens=u.get("input_tokens"), output_tokens=u.get("output_tokens"),
                                  cache_read_tokens=u.get("cached_input_tokens"), reasoning_tokens=u.get("reasoning_output_tokens")),
-                "cost_usd": None, "quota": {}, "denied_actions": [], "estimated": False}
+                "cost_usd": None, "quota": self._quota(ctx), "denied_actions": [], "estimated": False}
+
+    def _quota(self, ctx):
+        env = build_env(self.cfg, ctx.home, ctx.tmp, {"CODEX_HOME": self._chome(ctx)})
+        return read_codex_quota(self.cfg, env, ctx.work)
 
     def finish(self, ctx):
         sync_back(os.path.join(self._chome(ctx), self.token_relpath), os.path.join(self.cfg.auth_dir, self.token_relpath))
