@@ -184,7 +184,22 @@ def test_codex_thanh_cong_co_usage(make_service):
     code, b = run(make_service("codex"), **CODEX_REQ)
     assert code == 200 and b["ok"] and b["text"] == "xin chào" and b["model"] == "gpt-6-luna"
     assert b["usage"] == {"input_tokens": 12773, "output_tokens": 5, "cache_read_tokens": 10880, "reasoning_tokens": 0}
-    assert b["cost_usd"] is None and b["quota"] == {}
+    assert b["cost_usd"] is None
+    assert b["quota"] == {"seven_day": {"utilization": 0.42, "resets_at": 1796713410}}   # gói Plus: chỉ có cửa sổ tuần
+
+
+def test_codex_khong_do_duoc_muc_dung_thi_van_thanh_cong(make_service, monkeypatch):
+    monkeypatch.setenv("STUB_NO_QUOTA", "1")
+    svc = make_service("codex", passthrough_env=("STUB_LOG", "STUB_NO_QUOTA"))
+    code, b = run(svc, **CODEX_REQ)
+    assert code == 200 and b["ok"] and b["quota"] == {}
+
+
+def test_codex_quota_doi_cua_so_theo_do_dai():
+    from runner.adapters import codex_quota_from_rate_limits as f
+    rl = {"primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 1}, "secondary": {"usedPercent": 250, "windowDurationMins": 10080, "resetsAt": 2}}
+    assert f(rl) == {"five_hour": {"utilization": 0.1, "resets_at": 1}, "seven_day": {"utilization": 1.0, "resets_at": 2}}
+    assert f(None) == {} and f({"primary": {"usedPercent": "x", "windowDurationMins": 300}}) == {} and f({"primary": {"usedPercent": 5, "windowDurationMins": 999}}) == {}
 
 
 def test_codex_args_cung_hoa(make_service):
