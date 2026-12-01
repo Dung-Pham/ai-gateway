@@ -1,5 +1,8 @@
 import hmac
 import json
+import os
+import re
+import shutil
 import sys
 import threading
 import time
@@ -25,23 +28,84 @@ class RunnerService:
         self.lock = threading.Lock()
         from .login import LoginManager
         self.login = LoginManager(cfg, self.adapter)
+        self._sess_locks = {}
+        self._sess_guard = threading.Lock()
+
+    # -- phiên kéo dài (claude --resume) ------------------------------------
+    @staticmethod
+    def _session_of(req):
+        s = req.get("session")
+        if s is None:
+            return None
+        ok = isinstance(s, dict) and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", str(s.get("id", ""))) and s.get("action") in ("new", "resume", "close")
+        if not ok:
+            raise RunnerError("bad_request", "Phiên không hợp lệ.")
+        return {"id": str(s["id"]), "action": s["action"]}
+
+    def _session_lock(self, sid):
+        with self._sess_guard:
+            return self._sess_locks.setdefault(sid, threading.Lock())
+
+    def _session_count(self):
+        root = os.path.join(self.cfg.work_root, "sessions")
+        return len(os.listdir(root)) if os.path.isdir(root) else 0
+
+    def close_session(self, sid):
+        shutil.rmtree(Ctx.session_dir(self.cfg, sid), ignore_errors=True)
+        with self._sess_guard:
+            self._sess_locks.pop(sid, None)
+
+    def reap_sessions(self, now=None):
+        """Xóa phiên không dùng quá session_ttl_s. Trả số phiên đã xóa."""
+        root, n, now = os.path.join(self.cfg.work_root, "sessions"), 0, now or time.time()
+        if not os.path.isdir(root):
+            return 0
+        for name in os.listdir(root):
+            d = os.path.join(root, name)
+            try:
+                if now - os.stat(d).st_mtime > self.cfg.session_ttl_s and self._session_lock(name).acquire(blocking=False):
+                    self.close_session(name)
+                    n += 1
+            except OSError:
+                pass
+        return n
 
     def execute(self, req: dict):
         """Trả (http_status, body). CLI lỗi vẫn là HTTP 200 với ok=false; chỉ lỗi truyền tải mới dùng mã khác."""
         if self.tripped:
             return 503, {"ok": False, "error_class": "tripped", "message": "Runner đã ngắt mạch vì vi phạm chính sách."}
         try:
+            sess = self._session_of(req)
+            if sess is not None and sess["action"] == "close":
+                self.close_session(sess["id"])
+                return 200, {"ok": True, "closed": True}
             self.adapter.validate(req)
+            if sess is not None and not getattr(self.adapter, "supports_sessions", False):
+                raise RunnerError("unsupported", "Runner này chưa hỗ trợ phiên kéo dài.")
         except RunnerError as e:
             return 400, {"ok": False, "error_class": e.error_class, "message": e.message}
+        if sess is not None:
+            if sess["action"] == "resume" and not os.path.isdir(Ctx.session_dir(self.cfg, sess["id"])):
+                return 200, {"ok": False, "error_class": "session_not_found", "message": "Phiên không còn (hết hạn hoặc runner đã khởi động lại)."}
+            if sess["action"] == "new" and self._session_count() >= self.cfg.session_max:
+                return 503, {"ok": False, "error_class": "busy", "message": "Hết chỗ giữ phiên."}
+            slock = self._session_lock(sess["id"])
+            if not slock.acquire(blocking=False):
+                return 503, {"ok": False, "error_class": "busy", "message": "Phiên đang được dùng bởi một yêu cầu khác."}
         if not self.sem.acquire(blocking=False):
+            if sess is not None:
+                slock.release()
             return 503, {"ok": False, "error_class": "busy", "message": "Hết chỗ chạy song song."}
         with self.lock:
             self.inflight += 1
         ctx = None
         t0 = time.monotonic()
         try:
-            ctx = Ctx.create(self.cfg, str(req.get("request_id", ""))[:40])
+            rid = str(req.get("request_id", ""))[:40]
+            ctx = Ctx.open_session(self.cfg, sess["id"], rid, create=sess["action"] == "new") if sess is not None else Ctx.create(self.cfg, rid)
+            if ctx is None:
+                raise RunnerError("session_not_found", "Phiên không còn.")
+            ctx.session = sess
             ctx.model = req["model"]
             ctx.capability = req.get("capability", "text")
             ctx.search = req.get("_search")
@@ -52,8 +116,12 @@ class RunnerService:
             result = self.adapter.parse(ctx, rc, out, err)
             self.adapter.post_check(ctx)
             result["duration_ms"] = int((time.monotonic() - t0) * 1000)
+            if sess is not None:
+                result["session"] = {"id": sess["id"]}
             return 200, {"ok": True, **result}
         except RunnerError as e:
+            if sess is not None and sess["action"] == "new" and ctx is not None:
+                ctx.keep = False                  # phiên mới chưa có lượt nào thành công thì không giữ lại (xóa sau khi ghi ngược token)
             if e.error_class == "policy_violation":
                 self.tripped = True
                 print(f"[runner] NGẮT MẠCH: {e.message}", file=sys.stderr, flush=True)
@@ -72,6 +140,8 @@ class RunnerService:
             with self.lock:
                 self.inflight -= 1
             self.sem.release()
+            if sess is not None:
+                slock.release()
 
 
 def make_handler(service: RunnerService):

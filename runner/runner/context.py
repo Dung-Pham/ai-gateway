@@ -12,6 +12,7 @@ class Ctx:
     work: str
     tmp: str
     request_id: str
+    keep: bool = False   # phiên kéo dài: thư mục gốc được giữ cho lượt sau (chỉ xóa khi đóng/hết hạn)
 
     @staticmethod
     def create(cfg, request_id: str) -> "Ctx":
@@ -23,7 +24,31 @@ class Ctx:
             os.mkdir(d, 0o700)
         return Ctx(cfg, root, home, work, tmp, request_id)
 
+    @staticmethod
+    def session_dir(cfg, sid: str) -> str:
+        return os.path.join(cfg.work_root, "sessions", sid)
+
+    @staticmethod
+    def open_session(cfg, sid: str, request_id: str, create: bool) -> "Ctx | None":
+        """Thư mục của một phiên kéo dài (nằm cùng work_root, nên cùng tmpfs: nội dung hội thoại KHÔNG ghi ra đĩa bền vững).
+        create=False mà chưa có thì trả None (phiên đã hết hạn/bị xóa)."""
+        root = Ctx.session_dir(cfg, sid)
+        if not os.path.isdir(root):
+            if not create:
+                return None
+            os.makedirs(os.path.dirname(root), mode=0o700, exist_ok=True)
+            os.mkdir(root, 0o700)
+        home, work, tmp = (os.path.join(root, n) for n in ("home", "work", "tmp"))
+        for d in (home, work, tmp):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        return Ctx(cfg, root, home, work, tmp, request_id, keep=True)
+
     def destroy(self) -> None:
+        if self.keep:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            os.makedirs(self.tmp, mode=0o700, exist_ok=True)
+            os.utime(self.root)
+            return
         shutil.rmtree(self.root, ignore_errors=True)
 
 

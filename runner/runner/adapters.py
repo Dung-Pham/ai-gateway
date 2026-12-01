@@ -108,6 +108,7 @@ class ClaudeAdapter(Adapter):
     name = "claude"
     capabilities = {"text", "web_search"}
     token_relpath = ".credentials.json"
+    supports_sessions = True   # --session-id / --resume: lượt sửa chỉ gửi phần mới, lịch sử nằm ở phiên (thư mục tmpfs, xóa sau session_ttl_s)
 
     def __init__(self, cfg):
         super().__init__(cfg)
@@ -135,7 +136,7 @@ class ClaudeAdapter(Adapter):
             return False
 
     def prepare(self, ctx):
-        os.makedirs(self._cfgdir(ctx), mode=0o700)
+        os.makedirs(self._cfgdir(ctx), mode=0o700, exist_ok=True)
         src, dst = os.path.join(self.cfg.auth_dir, self.token_relpath), os.path.join(self._cfgdir(ctx), self.token_relpath)
         ctx.holds_refresh_lock = False
         if self._token_near_expiry():
@@ -156,6 +157,27 @@ class ClaudeAdapter(Adapter):
             args += ["--allowedTools", "WebSearch", "--max-turns", "6", "--system-prompt=" + S.SEARCH_SYSTEM]
             return args, S.build_prompt(req["_search"]).encode("utf-8"), {"CLAUDE_CONFIG_DIR": self._cfgdir(ctx)}
         system, user = req.get("system", ""), req["user"]
+        sess = getattr(ctx, "session", None)
+        if sess is not None:
+            # Phiên kéo dài: bỏ --no-session-persistence để CLI lưu lịch sử vào CLAUDE_CONFIG_DIR của phiên (tmpfs, xóa khi đóng/hết hạn).
+            # Lời nhắc hệ thống chỉ gửi ở lượt đầu; các lượt sau dùng lại đúng bản đã lưu (khác đi sẽ làm mất bộ nhớ đệm và đổi hành vi).
+            args.remove("--no-session-persistence")
+            sys_file = os.path.join(ctx.root, "system.txt")
+            if sess["action"] == "new":
+                args += ["--session-id", sess["id"]]
+                if system and len(system.encode()) <= self.cfg.max_prompt_bytes:
+                    fd = os.open(sys_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(system)
+                else:
+                    user = compose(system, user)
+                    system = ""
+            else:
+                args += ["--resume", sess["id"]]
+                system = open(sys_file, encoding="utf-8").read() if os.path.isfile(sys_file) else ""
+            if system:
+                args.append("--system-prompt=" + system)
+            return args, user.encode("utf-8"), {"CLAUDE_CONFIG_DIR": self._cfgdir(ctx)}
         if system and len(system.encode()) <= self.cfg.max_prompt_bytes:
             args.append("--system-prompt=" + system)
         else:
@@ -186,6 +208,8 @@ class ClaudeAdapter(Adapter):
                 if info.get("status") not in (None, "allowed", "allowed_warning"):
                     limited = True
         res = next((e for e in reversed(events) if e.get("type") == "result"), None)
+        if getattr(ctx, "session", None) is not None and "no conversation found" in ((err or "") + " " + (out or "")).lower():
+            raise RunnerError("session_not_found", "CLI không còn lịch sử phiên.")
         if res is None:
             msg = (err or out)[:300]
             if looks_auth_expired(msg):
