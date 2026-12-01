@@ -25,6 +25,7 @@ from .state import State
 
 log = logging.getLogger("gateway")
 PROVIDERS = ("claude", "grok", "agy", "codex")
+SESSION_ID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 RETRYABLE = {"rate_limited", "auth_expired", "busy", "tripped"}
 
@@ -135,6 +136,11 @@ def create_app(settings: Settings, *, engine=None, runner_client=None, clock=Non
         if body.get("stream"):
             raise ApiError(400, "stream_not_supported", "Chưa hỗ trợ stream.")
         system, user = flatten(body.get("messages"))
+        sess = body.get("x_session")   # phiên kéo dài (chỉ Claude): {"id": uuid, "action": "new"|"resume", "runner": nhãn tài khoản giữ phiên (khi resume)}
+        if sess is not None:
+            if not (isinstance(sess, dict) and re.fullmatch(SESSION_ID_RE, str(sess.get("id", ""))) and sess.get("action") in ("new", "resume")
+                    and (sess["action"] == "new" or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", str(sess.get("runner", ""))))):
+                raise ApiError(400, "invalid_request", "x_session không hợp lệ.")
         model_req = body.get("model")
         if not isinstance(model_req, str) or not model_req:
             raise ApiError(400, "invalid_request", "Thiếu model.")
@@ -166,6 +172,15 @@ def create_app(settings: Settings, *, engine=None, runner_client=None, clock=Non
 
         cands = [a for a in order([a for a in primary if a["provider"] == provider], strategy, (app_id, "p"))] + \
                 [a for a in order([a for a in fallback if a["provider"] == provider and a["id"] not in {x["id"] for x in primary}], "least_used", (app_id, "f"))]
+        payload = {"system": system, "user": user}
+        if sess is not None:
+            if provider != "claude":
+                raise ApiError(501, "capability_not_supported", "Phiên kéo dài chỉ hỗ trợ Claude.")
+            payload["session"] = {"id": str(sess["id"]), "action": sess["action"]}
+            if sess["action"] == "resume":   # lịch sử nằm ở đúng một runner: không đổi tài khoản được
+                cands = [a for a in cands if a["label"] == sess["runner"]]
+                if not cands:
+                    raise ApiError(409, "session_lost", "Phiên không còn: tài khoản giữ phiên không khả dụng.")
         request_id = "req_" + secrets.token_hex(6)
         state.app_inflight[app_id] += 1
         try:
@@ -173,7 +188,7 @@ def create_app(settings: Settings, *, engine=None, runner_client=None, clock=Non
                 return {"id": "chatcmpl-" + request_id[4:], "object": "chat.completion", "created": int(clock.epoch()), "model": f"{provider}:{model}",
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": res["text"]}, "finish_reason": "stop"}],
                         "usage": {"prompt_tokens": tin, "completion_tokens": tout, "total_tokens": tin + tout}}
-            return await dispatch(ident, request_id, "text", provider, model, {"system": system, "user": user}, cands, warnings, t0, build)
+            return await dispatch(ident, request_id, "text", provider, model, payload, cands, warnings, t0, build)
         finally:
             state.app_inflight[app_id] = max(0, state.app_inflight[app_id] - 1)
 
@@ -240,7 +255,7 @@ def create_app(settings: Settings, *, engine=None, runner_client=None, clock=Non
                         "busy": (503, "no_account_available"), "tripped": (503, "no_account_available"),
                         "timeout": (504, "upstream_timeout"), "policy_violation": (502, "upstream_policy_violation"),
                         "tool_denied": (502, "empty_response"), "bad_request": (400, "invalid_request"),
-                        "unsupported": (501, "capability_not_supported")}.get(cls, (502, "upstream_error"))
+                        "unsupported": (501, "capability_not_supported"), "session_not_found": (409, "session_lost")}.get(cls, (502, "upstream_error"))
         raise ApiError(status, code, "Yêu cầu không hoàn thành: " + cls, {"Retry-After": "30"} if status in (429, 503) else {})
 
     async def success(ident, acc, capability, provider, model, res, request_id, lat, warnings, build):
@@ -262,7 +277,10 @@ def create_app(settings: Settings, *, engine=None, runner_client=None, clock=Non
         headers = {"X-Gateway-Account": acc["label"], "X-Gateway-Request-Id": request_id, "X-Gateway-Units": str(weighted)}
         if warnings:
             headers["X-Gateway-Warning"] = ",".join(warnings)
-        return JSONResponse(build(res, tin, tout), headers=headers)
+        out = build(res, tin, tout)
+        if isinstance(res.get("session"), dict) and res["session"].get("id"):
+            out["x_session"] = {"id": res["session"]["id"], "runner": acc["label"]}   # bên gọi gửi lại nguyên văn ở lượt sau
+        return JSONResponse(out, headers=headers)
 
     # ------------------------------------------------------------------ POST /v1/search (tương thích cầu nối cũ)
     @app.post("/v1/search")
@@ -322,6 +340,21 @@ def create_app(settings: Settings, *, engine=None, runner_client=None, clock=Non
             state.app_inflight[app_id] = max(0, state.app_inflight[app_id] - 1)
 
     # ------------------------------------------------------------------ GET /v1/models
+    @app.delete("/v1/sessions/{sid}")
+    async def close_session(sid: str, request: Request):
+        """Đóng phiên kéo dài (xóa lịch sử ở runner). Không lỗi nếu phiên đã mất: bên gọi chỉ cần chắc chắn nó không còn."""
+        await authenticate(request)
+        runner_label = request.query_params.get("runner", "")
+        if not re.fullmatch(SESSION_ID_RE, sid) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", runner_label):
+            raise ApiError(400, "invalid_request", "Tham số không hợp lệ.")
+        secret = settings.runner_secrets.get(runner_label)
+        acc = await threaded(store.account_by_label, runner_label)
+        if not secret or not acc:
+            return JSONResponse({"closed": False})
+        url = validate_runner_url(acc["runner_url"], settings.runner_host_regex, settings.allow_runner_port_min)
+        _code, res = await runner.run(RunnerRef(runner_label, url, secret), {"request_id": "req_close", "session": {"id": sid, "action": "close"}})
+        return JSONResponse({"closed": bool(res.get("ok"))})
+
     @app.get("/v1/models")
     async def models(request: Request):
         ident = await authenticate(request)

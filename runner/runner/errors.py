@@ -12,6 +12,7 @@ ERROR_CLASSES = (
     "busy",              # hết chỗ chạy song song
     "tripped",           # runner đã ngắt mạch, từ chối mọi yêu cầu cho tới khi khởi động lại
     "unsupported",       # khả năng chưa hỗ trợ
+    "session_not_found", # phiên kéo dài đã hết hạn/bị xóa/chưa có: bên gọi phải gửi lại đầy đủ như phiên mới
 )
 
 

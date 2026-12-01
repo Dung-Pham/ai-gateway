@@ -25,6 +25,8 @@ class Config:
     passthrough_env: tuple[str, ...] = ()   # CHỈ dùng cho test; mặc định rỗng
     allow_unpinned: bool = False       # CHỈ dùng cho test/dev; production phải có cli_sha256
     proxy_env: dict = field(default_factory=dict)
+    session_ttl_s: int = 1800          # lưới an toàn: phiên bị bỏ rơi (tiến trình bên gọi chết) không dùng quá ngần này giây thì bị xóa; bên gọi bình thường đóng phiên ngay khi bài xong
+    session_max: int = 24              # trần số phiên đang giữ; hết chỗ thì phiên MỚI bị từ chối (busy), bên gọi tự quay về cách cũ
 
     @staticmethod
     def from_env(env=os.environ) -> "Config":
@@ -56,6 +58,8 @@ class Config:
             port=int(env.get("RUNNER_PORT", "8800")),
             allow_unpinned=env.get("RUNNER_ALLOW_UNPINNED") == "1",
             proxy_env=proxy_env,
+            session_ttl_s=int(env.get("RUNNER_SESSION_TTL_S", "1800")),
+            session_max=int(env.get("RUNNER_SESSION_MAX", "24")),
         )
 
 
