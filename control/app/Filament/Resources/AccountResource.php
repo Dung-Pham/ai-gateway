@@ -66,7 +66,7 @@ class AccountResource extends Resource
                         ->afterStateUpdated(fn ($state, $set, string $operation) => $operation === 'create' && filled($state) ? $set('runner_url', "http://runner-{$state}:8800") : null)
                         ->helperText('Chữ thường, số, gạch ngang (ví dụ claude-runner-01). Xuất hiện trong nhật ký nên không đổi được sau khi tạo.'),
                     Forms\Components\TextInput::make('plan')->label('Gói')->maxLength(64)->placeholder('Ví dụ: Gói Max'),
-                    Forms\Components\TextInput::make('max_concurrency')->label('Số lượt chạy song song tối đa')->numeric()->minValue(1)->maxValue(16)->default(2)->required()
+                    Forms\Components\TextInput::make('max_concurrency')->label('Số lượt chạy song song tối đa')->numeric()->minValue(1)->maxValue(30)->default(2)->required()
                         ->helperText('Mỗi lượt là một tiến trình CLI tốn RAM. Giá trị an toàn chốt sau khi đo (thăm dò P8).'),
                     Forms\Components\TextInput::make('runner_url')->label('Địa chỉ runner (nội bộ)')->required()->maxLength(255)->columnSpanFull()
                         ->rules([fn () => function (string $attribute, $value, \Closure $fail) {

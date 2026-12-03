@@ -70,6 +70,20 @@ class ScreensTest extends TestCase
         Livewire::test(CreateAccount::class)->assertFormSet(['max_concurrency' => 2]);
     }
 
+    public function test_account_concurrency_accepts_up_to_30_and_rejects_31(): void
+    {
+        $this->admin();
+        $p = Provider::create(['code' => 'claude', 'name' => 'Claude', 'color' => '#6D5BD0']);
+        Livewire::test(CreateAccount::class)
+            ->fillForm(['provider_id' => $p->id, 'label' => 'claude-01', 'max_concurrency' => 31, 'runner_url' => 'http://runner-claude-01:8800'])
+            ->call('create')->assertHasFormErrors(['max_concurrency']);
+        $this->assertSame(0, Account::count());
+        Livewire::test(CreateAccount::class)
+            ->fillForm(['provider_id' => $p->id, 'label' => 'claude-01', 'max_concurrency' => 30, 'runner_url' => 'http://runner-claude-01:8800'])
+            ->call('create')->assertHasNoFormErrors();
+        $this->assertSame(30, Account::firstOrFail()->max_concurrency);
+    }
+
     public function test_label_must_be_slug(): void
     {
         $this->admin();
