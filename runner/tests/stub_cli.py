@@ -38,6 +38,18 @@ if argv[:2] in (["login", "--device-auth"], ["login", "--device-code"]):     # C
         time.sleep(0.05)
     print("Error: device code expired"); sys.exit(1)
 
+if argv[:1] == ["app-server"]:      # Codex: máy chủ JSON-RPC. Phản hồi account/rateLimits/read lấy từ codex-cli 0.163.0 thật (01/12/2026, gói Plus)
+    for raw in sys.stdin:
+        m = json.loads(raw)
+        if m.get("method") == "initialize":
+            print(json.dumps({"id": m["id"], "result": {"codexHome": os.environ.get("CODEX_HOME")}}), flush=True)
+        elif m.get("method") == "account/rateLimits/read":
+            if os.environ.get("STUB_NO_QUOTA"):
+                sys.exit(1)
+            print(json.dumps({"id": m["id"], "result": {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 42, "windowDurationMins": 10080, "resetsAt": 1796713410},
+                                                                         "secondary": None, "planType": "plus"}}}), flush=True)
+    sys.exit(0)
+
 prov = "codex" if argv[:1] == ["exec"] else "claude" if "-p" in argv else "grok" if "--prompt-file" in argv else "agy"
 if prov in ("claude", "codex"):
     prompt = sys.stdin.read()
